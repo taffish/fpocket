@@ -1,0 +1,2 @@
+<taf-app:container:ghcr.io/taffish/fpocket:4.2.3-r1$@[docker/podman: --platform linux/amd64]>
+fpocket ::*ARGV*::
