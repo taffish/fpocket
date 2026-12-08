@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""Bounded, offline packaging probes; no production scientific acceptance."""
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+D = Path('/opt/fpocket/share')
+mode = sys.argv[1] if len(sys.argv) == 2 else ''
+
+def run(args, work, ok=True):
+    p = subprocess.run(args, cwd=work, capture_output=True, timeout=150)
+    if (p.returncode != 0 if ok else p.returncode <= 0):
+        sys.stderr.buffer.write(p.stdout + p.stderr)
+        raise RuntimeError(f'{args[0]} unexpected exit {p.returncode}')
+    return p
+
+def nonempty(path):
+    assert path.is_file() and path.stat().st_size > 0, path
+
+with tempfile.TemporaryDirectory(prefix='fpocket-smoke-') as tmp:
+    w = Path(tmp)
+    if mode == 'identity':
+        source = (D/'doc/fpocket/source.txt').read_text()
+        for line in ('fpocket 4.2.4', 'build_arch=LINUXAMD64',
+                     'upstream_commit=467d058534cea9f12edde309648d6c4018573ab1',
+                     'sha256=c9bae58627319b2c4c3e2550158c7e9b010095ce7caffe9b1047ef267afd7433'):
+            assert line in source.splitlines(), line
+        for line in (D/'doc/fpocket/installed.sha256').read_text().splitlines():
+            expected, path = line.split('  ', 1)
+            assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == expected, path
+        for name in ('LICENSE', 'QHULL_COPYING.txt', 'Qhull-COPYING.txt', 'GPL-3', 'sort.c-notice', 'molfile-UIUC.txt'):
+            nonempty(D/'licenses/fpocket'/name)
+    elif mode == 'dependencies':
+        import numpy
+        for name in ('fpocket', 'mdpocket', 'dpocket', 'tpocket'):
+            path = shutil.which(name); assert path, name
+            p = run(['ldd', path], w)
+            assert b'not found' not in p.stdout+p.stderr
+            assert Path(path).read_bytes()[:4] == b'\x7fELF'
+        for f in (D/'scripts').glob('*.py'): compile(f.read_text(), str(f), 'exec')
+    elif mode == 'help':
+        for name in ('fpocket', 'mdpocket', 'dpocket', 'tpocket'):
+            p = subprocess.run([name], cwd=w, capture_output=True, timeout=20)
+            assert p.returncode >= 0 and name.encode() in p.stdout+p.stderr, name
+    elif mode in ('pdb', 'cif', 'chain'):
+        name = '7z9t.cif' if mode == 'chain' else '1UYD.'+mode
+        shutil.copyfile(D/'testdata'/name, w/name)
+        p = run(['fpocket', '-f', name]+(['-d'] if mode == 'chain' else []), w)
+        if mode == 'chain':
+            text = p.stdout.decode('ascii')
+            assert 'AAA' in text and 'BBB' in text and '\x00' not in text
+        else:
+            nonempty(w/'1UYD_out/1UYD_info.txt')
+            assert 'Pocket' in (w/'1UYD_out/1UYD_info.txt').read_text()
+            nonempty(w/('1UYD_out/1UYD_out.'+mode))
+    elif mode in ('dpocket', 'tpocket'):
+        for name in ('1ATP.pdb', '3LKF.pdb', '7TAA.pdb'):
+            shutil.copyfile(D/'testdata'/name, w/name)
+        (w/'list.txt').write_text('1ATP.pdb atp\n3LKF.pdb pc\n7TAA.pdb abc\n' if mode=='dpocket' else '1ATP.pdb 1ATP.pdb atp\n')
+        run([mode, '-f' if mode=='dpocket' else '-L', 'list.txt'], w)
+        outputs=list(w.glob('dpout_*.txt' if mode=='dpocket' else 'stats_*.txt'))
+        assert outputs, mode
+        for f in outputs: nonempty(f)
+    elif mode == 'mdpocket':
+        for f in (D/'testdata/mdpocket').iterdir(): shutil.copyfile(f, w/f.name)
+        run(['mdpocket', '--pdb_list', 'input.txt', '-f', '2yex.pdb', '-o', 'mdpout'], w)
+        for name in ('mdpout_freq_iso_0_5.pdb', 'mdpout_dens_iso_8.pdb'): nonempty(w/name)
+    elif mode == 'trajectory':
+        source=(D/'testdata/1UYD.pdb').read_text()
+        atoms=[x for x in source.splitlines() if x.startswith('ATOM  ') and x[16] in ' A' and x[76:78].strip()!='H']
+        (w/'reference.pdb').write_text('\n'.join(atoms)+'\nEND\n')
+        xyz=[float(x[i:i+8]) for x in atoms for i in (30,38,46)]
+        frame='\n'.join(''.join(f'{v:8.3f}' for v in xyz[i:i+10]) for i in range(0,len(xyz),10))+'\n'
+        (w/'two-frames.crd').write_text('Synthetic repeated coordinates for packaging validation\n'+frame+frame)
+        p=run(['mdpocket','-f','reference.pdb','--trajectory_file','two-frames.crd','--trajectory_format','crd','-o','traj'],w)
+        assert b'analysing snapshot 2' in p.stdout
+        for name in ('traj_dens.dx','traj_freq.dx','traj_dens_iso_8.pdb'):nonempty(w/name)
+    elif mode == 'helpers':
+        snapshots=w/'snapshots'; snapshots.mkdir()
+        for name in ('frame10.pdb', 'frame2.pdb', 'frame1.pdb'):
+            shutil.copyfile(D/'testdata/1UYD.pdb', snapshots/name)
+        run(['createMDPocketInputFile.py', str(snapshots), 'list.txt'], w)
+        assert (w/'list.txt').read_text().splitlines() == [str(snapshots/f'frame{n}.pdb') for n in (1,2,10)]
+        for count in (1,2,3,4,5,6):
+            grid=w/'grid.dx'
+            grid.write_text(f'object 1 class gridpositions counts 1 1 {count}\norigin 10 20 30\ndelta 1 0 0\ndelta 0 1 0\ndelta 0 0 1\nobject 2 class gridconnections counts 1 1 {count}\nobject 3 class array type double rank 0 items {count} data follows\n'+
+                            '\n'.join(' '.join(['1']*min(3,count-i)) for i in range(0,count,3))+'\n')
+            run(['extractISOPdb.py', 'grid.dx', 'grid.pdb', '0.5'], w)
+            atoms=(w/'grid.pdb').read_text().splitlines()
+            assert len(atoms)==count
+            assert [float(x[46:54]) for x in atoms]==[30.+i for i in range(count)]
+    elif mode == 'io':
+        name='space \"中文\";touch TAF_SENTINEL;#.pdb'
+        shutil.copyfile(D/'testdata/1UYD.pdb', w/name)
+        run(['fpocket', '-f', name], w)
+        nonempty(w/(name[:-4]+'_out')/(name[:-4]+'_info.txt'))
+        assert not (w/'TAF_SENTINEL').exists()
+        run(['fpocket', '-f', 'missing.pdb'], w, False)
+        shutil.copyfile(D/'testdata/1UYD.pdb', w/'occupied.pdb')
+        (w/'occupied_out').write_text('keep')
+        run(['fpocket', '-f', 'occupied.pdb'], w, False)
+        assert (w/'occupied_out').read_text()=='keep'
+        for command, flag in (('mdpocket','-t'),('mdpocket','-O'),('mdpocket','-P'),
+                              ('mdpocket','-T'),('mdpocket','-w'),('mdpocket','-o'),('dpocket','-o')):
+            run([command, flag, 'x'*600], w, False)
+        for command, flag in (('mdpocket','-L'),('dpocket','-f'),('tpocket','-L')):
+            run([command, flag, 'absent-list.txt'], w, False)
+    else:
+        raise SystemExit('Usage: fpocket-smoke identity|dependencies|help|pdb|cif|chain|dpocket|tpocket|mdpocket|trajectory|helpers|io')
+print('PASS '+mode)

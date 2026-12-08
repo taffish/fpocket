@@ -1,0 +1,1308 @@
+--- a/headers/fp_io.h
++++ b/headers/fp_io.h
+@@ -0,0 +1,145 @@
++/* TAFFISH downstream I/O-only patch; MIT, like the surrounding fpocket code. */
++#ifndef FP_IO_H
++#define FP_IO_H
++#include <errno.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#define FP_IO_PATH_MAX (2 * M_MAX_PDB_NAME_LEN + 128)
++
++static inline void fp_io_die(const char *operation, const char *path)
++{
++    int saved = errno ? errno : EIO;
++    fprintf(stderr, "fpocket I/O: %s [%s]: %s\n", operation, path, strerror(saved));
++    exit(EXIT_FAILURE);
++}
++
++static inline void fp_io_copy(char *dest, size_t size, const char *src)
++{
++    if (!src || !*src || strlen(src) >= size) {
++        errno = ENAMETOOLONG;
++        fp_io_die("invalid/too long path", src ? src : "null");
++    }
++    memcpy(dest, src, strlen(src) + 1);
++}
++
++static inline void fp_io_snprintf(char *dest, size_t size, const char *format, ...)
++{
++    va_list args;
++    va_start(args, format);
++    int n = vsnprintf(dest, size, format, args);
++    va_end(args);
++    if (n < 0 || (size_t)n >= size) {
++        errno = ENAMETOOLONG;
++        fp_io_die("format path", format);
++    }
++}
++#define fp_io_format(dest, ...) fp_io_snprintf(dest, sizeof(dest), __VA_ARGS__)
++
++static inline void fp_io_mkdir(const char *path)
++{
++    struct stat st;
++    if (mkdir(path, 0777) == 0) return;
++    if (errno == EEXIST && lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
++    fp_io_die("create output directory (not a symlink)", path);
++}
++
++static inline FILE *fp_io_open(const char *path, const char *mode)
++{
++    FILE *stream = fopen(path, mode);
++    if (!stream) fp_io_die("open", path);
++    return stream;
++}
++
++static inline int fp_io_close(FILE *stream)
++{
++    if (!stream) { errno = EINVAL; fp_io_die("close", "null stream"); }
++    int failed = ferror(stream);
++    int result = fclose(stream);
++    if (failed && result == 0) errno = EIO;
++    if (failed || result != 0) fp_io_die("write/close", "output stream");
++    return 0;
++}
++
++static inline void fp_io_make_executable(FILE *stream)
++{
++    struct stat st;
++    int fd = fileno(stream);
++    if (fstat(fd, &st) != 0) fp_io_die("stat launcher", "output stream");
++    /* Add execute only where read permission already exists (respect umask). */
++    mode_t bits = ((st.st_mode & S_IRUSR) ? S_IXUSR : 0) |
++                  ((st.st_mode & S_IRGRP) ? S_IXGRP : 0) |
++                  ((st.st_mode & S_IROTH) ? S_IXOTH : 0);
++    if (fchmod(fd, (st.st_mode & 0777) | bits) != 0)
++        fp_io_die("chmod launcher", "output stream");
++}
++
++/* Quote literals for the language that consumes them, not for C formatting. */
++static inline void fp_io_shell_literal(FILE *stream, const char *name, const char *suffix)
++{
++    fputs("'./", stream);
++    const char *parts[] = {name, suffix};
++    for (size_t k = 0; k < 2; ++k) {
++        for (const unsigned char *p = (const unsigned char *)parts[k]; *p; ++p) {
++            if (*p == '\'') fputs("'\"'\"'", stream);
++            else fputc(*p, stream);
++        }
++    }
++    fputc('\'', stream);
++}
++
++static inline void fp_io_tcl_literal(FILE *stream, const char *name, const char *suffix)
++{
++    fputs("\"./", stream);
++    const char *parts[] = {name, suffix};
++    for (size_t k = 0; k < 2; ++k) {
++        for (const unsigned char *p = (const unsigned char *)parts[k]; *p; ++p) {
++            if (strchr("\\\"$[]", *p)) { fputc('\\', stream); fputc(*p, stream); }
++            else if (*p < 32 || *p == 127) fprintf(stream, "\\u%04x", *p);
++            else fputc(*p, stream);
++        }
++    }
++    fputc('"', stream);
++}
++
++static inline void fp_io_python_literal(FILE *stream, const char *name)
++{
++    fputs("\"./", stream);
++    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
++        if (*p == '\\' || *p == '"') { fputc('\\', stream); fputc(*p, stream); }
++        else if (*p < 32 || *p == 127) fprintf(stream, "\\x%02x", *p);
++        else fputc(*p, stream);
++    }
++    fputc('"', stream);
++}
++
++static inline void fp_io_launcher(FILE *stream, const char *viewer,
++                                  const char *structure, const char *name, const char *suffix)
++{
++    fputs("#!/bin/bash\nCDPATH= cd -- \"$(dirname -- \"$0\")\" || exit 1\nexec ", stream);
++    fprintf(stream, "%s ", viewer); /* fixed program name, never user input */
++    if (structure) {
++        fp_io_shell_literal(stream, structure, "");
++        fputs(" -e ", stream);
++    }
++    fp_io_shell_literal(stream, name, suffix);
++    fputc('\n', stream);
++    fp_io_make_executable(stream);
++}
++
++/* CIF data block identifiers cannot contain whitespace/control bytes. */
++static inline void fp_io_cif_block(FILE *stream, const char *name)
++{
++    fputs("data_", stream);
++    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
++        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
++            (*p >= '0' && *p <= '9') || strchr("_.-", *p)) fputc(*p, stream);
++        else fprintf(stream, "_%02X", *p);
++    }
++    fputs("\n# \n", stream);
++}
++#endif
+--- a/scripts/extractISOPdb.py
++++ b/scripts/extractISOPdb.py
+@@ -77,12 +77,13 @@
+ path=open(pathOutput,"w")
+ 
+ counter=1
+-for count in range(n_entries//3) :
++for count in range((n_entries+2)//3) :
+ 	c=f.readline().split()
+-	if(len(c)!=3) : 
++	expected=min(3,n_entries-count*3)
++	if(len(c)!=expected) :
+ 		print("error reading grid data")
+ 		sys.exit("exiting the program")
+-	for i in range(3):
++	for i in range(expected):
+ 		if (iso_value<0 and float(c[i]) < iso_value) or (iso_value > 0 and float(c[i]) > iso_value) :
+ 			path.write('ATOM  %5d  C   PTH     1    %8.3f%8.3f%8.3f%6.2f%6.2f\n'%(counter,origin[0]+float(x)*delta[0],origin[1]+float(y)*delta[1],origin[2]+float(z)*delta[2],0.0,0.0))
+ 			counter+=1
+--- a/src/dparams.c
++++ b/src/dparams.c
+@@ -1,5 +1,6 @@
+ 
+ #include "../headers/dparams.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -120,14 +121,17 @@
+                     break;
+ 
+                 case M_DPAR_OUTPUT_FILE:
++                    if (i < nargs - 1 && strlen(args[i+1]) >= M_MAX_FILE_NAME_LENGTH) {
++                        errno = ENAMETOOLONG; fp_io_die("output prefix too long", args[i+1]);
++                    }
+                     if (nstats >= 1) fprintf(stdout, "! More than one single file for the stats output file has been given. Ignoring this one.\n");
+                     else {
+                         if (i < nargs - 1) {
+                             if (strlen(args[++i]) < M_MAX_FILE_NAME_LENGTH) {
+                                 remove_ext(args[i]);
+-                                sprintf(par->f_exp, "%s_exp.txt", args[i]);
+-                                sprintf(par->f_fpckp, "%s_fp.txt", args[i]);
+-                                sprintf(par->f_fpcknp, "%s_fpn.txt", args[i]);
++                                fp_io_snprintf(par->f_exp, M_MAX_FILE_NAME_LENGTH, "%s_exp.txt", args[i]);
++                                fp_io_snprintf(par->f_fpckp, M_MAX_FILE_NAME_LENGTH, "%s_fp.txt", args[i]);
++                                fp_io_snprintf(par->f_fpcknp, M_MAX_FILE_NAME_LENGTH, "%s_fpn.txt", args[i]);
+                             } else fprintf(stdout, "! Output file name is too long... Keeping default.");
+                         } else {
+                             fprintf(stdout, "! Invalid output file name argument missing.\n");
+@@ -213,7 +217,7 @@
+             ligbuf[5];
+ 
+     /* Loading data. */
+-    f = fopen(str_list_file, "r");
++    f = fp_io_open(str_list_file, "r");
+     /*
+             printf(str_list_file);
+      */
+--- a/src/dpocket.c
++++ b/src/dpocket.c
+@@ -1,5 +1,6 @@
+ 
+ #include "../headers/dpocket.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -99,9 +100,9 @@
+ 	if(par) {
+ 	/* Opening output file file */
+ 
+-		fout[0] = fopen(par->f_exp,"w") ;
+-		fout[1] = fopen(par->f_fpckp,"w") ;
+-		fout[2] = fopen(par->f_fpcknp,"w") ;
++		fout[0] = fp_io_open(par->f_exp,"w") ;
++		fout[1] = fp_io_open(par->f_fpckp,"w") ;
++		fout[2] = fp_io_open(par->f_fpcknp,"w") ;
+ 
+ 		if(fout[0] && fout[1] && fout[2]) {
+ 
+@@ -129,7 +130,7 @@
+ 				fflush(stdout) ;
+ 			}
+ 
+-			for( i = 0 ; i < 3 ; i++ ) fclose(fout[i]) ;
++			for( i = 0 ; i < 3 ; i++ ) fp_io_close(fout[i]) ;
+ 		}
+ 		else {
+ 			if(! fout[0]) {
+--- a/src/fparams.c
++++ b/src/fparams.c
+@@ -1,5 +1,6 @@
+ 
+ #include "../headers/fparams.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -321,7 +322,7 @@
+         case M_PAR_PDB_FILE:
+             //                printf("option -f with value `%s'\n", optarg);
+             status++;
+-            strcpy(par->pdb_path, optarg);
++            fp_io_copy(par->pdb_path, sizeof(par->pdb_path), optarg);
+ 
+             break;
+         case M_PAR_MIN_ASHAPE_SIZE:
+@@ -364,7 +365,7 @@
+             /*memcpy ( (void *)par->clustering_method,optarg,sizeof(optarg));*/
+             break;
+         case M_PAR_TOPOLOGY:
+-            strcpy(par->topology_path, optarg);
++            fp_io_copy(par->topology_path, sizeof(par->topology_path), optarg);
+             break;
+         case M_PAR_DB_RUN:
+             par->db_run = 1;
+--- a/src/fpmain.c
++++ b/src/fpmain.c
+@@ -1,5 +1,6 @@
+ 
+ #include "../headers/fpmain.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -100,6 +101,8 @@
+                 print_number_of_objects_in_memory();
+         free_all();
+ 
++        if (fflush(stdout) != 0 || ferror(stdout))
++                fp_io_die("flush", "stdout");
+         return 0;
+ }
+ /**
+@@ -133,7 +136,7 @@
+         {
+                 fprintf(stderr, "! Invalid length for the pdb file name. (Max: %d, Min 1)\n",
+                         M_MAX_PDB_NAME_LEN);
+-                return;
++                exit(EXIT_FAILURE);
+         }
+ 
+         /* Try to open it */
+@@ -235,6 +238,10 @@
+                 pdb = open_mmcif(fpath, NULL, keep_lig, par->model_number, par);
+         else if (strstr(par->pdb_path, ".pdb"))
+                 pdb = rpdb_open(fpath, NULL, keep_lig, par->model_number, par);
++        else {
++                errno = EINVAL;
++                fp_io_die("expected PDB or mmCIF path", fpath);
++        }
+ 
+         return pdb;
+ }
+@@ -248,4 +255,4 @@
+         }
+         else if (strstr(par->pdb_path, ".pdb"))
+                 rpdb_read(pdb, NULL, keep_lig, par->model_number, par);
+-}
+\ No newline at end of file
++}
+--- a/src/fpout.c
++++ b/src/fpout.c
+@@ -1,5 +1,6 @@
+ 
+ #include "../headers/fpout.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -55,16 +56,14 @@
+ extern char write_mode[10];
+ void write_out_fpocket(c_lst_pockets *pockets, s_pdb *pdb, char *pdbname)
+ {
+-   char pdb_code[350] = "";
+-   char pdb_path[350] = "";
+-   char out_path[350] = "";
+-   char out_path_tmp[350] = "";
+-   char pdb_out_path[350] = "";
+-   char info_out_path[350] = "";
+-   char mmcif_out_path[350] = "";
+-   char fout[350] = "";
+-   char command[370] = "";
+-   int status;
++   char pdb_code[FP_IO_PATH_MAX] = "";
++   char pdb_path[FP_IO_PATH_MAX] = "";
++   char out_path[FP_IO_PATH_MAX] = "";
++   char out_path_tmp[FP_IO_PATH_MAX] = "";
++   char pdb_out_path[FP_IO_PATH_MAX] = "";
++   char info_out_path[FP_IO_PATH_MAX] = "";
++   char mmcif_out_path[FP_IO_PATH_MAX] = "";
++   char fout[FP_IO_PATH_MAX] = "";
+ 
+    if (pockets)
+    {
+@@ -75,59 +74,50 @@
+       remove_path(pdb_code);
+ 
+       if (strlen(pdb_path) > 0)
+-         sprintf(out_path, "%s/%s_out", pdb_path, pdb_code);
++         fp_io_format(out_path, "%s/%s_out", pdb_path, pdb_code);
+       else
+-         sprintf(out_path, "%s_out", pdb_code);
+-
+-      sprintf(command, "mkdir -p %s", out_path);
+-      status = system(command);
+-      if (status != 0)
+-      {
+-         return;
+-      }
+-
+-      sprintf(out_path_tmp, "%s/%s", out_path, pdb_code);
+-      sprintf(pdb_out_path, "%s_out.pdb", out_path_tmp);
+-
+-      sprintf(mmcif_out_path, "%s_out.cif", out_path_tmp);
++         fp_io_format(out_path, "%s_out", pdb_code);
++
++      fp_io_mkdir(out_path);
++
++      fp_io_format(out_path_tmp, "%s/%s", out_path, pdb_code);
++      fp_io_format(pdb_out_path, "%s_out.pdb", out_path_tmp);
++
++      fp_io_format(mmcif_out_path, "%s_out.cif", out_path_tmp);
+       
+       /* Write vmd and pymol scripts */
+-      sprintf(fout, "%s_out.pdb", pdb_code);
++      fp_io_format(fout, "%s_out.pdb", pdb_code);
+       write_visualization(out_path_tmp, fout);
+       
+       /* Writing full pdb */
+       //printf("%s\n",write_mode);
+       if(write_mode[0] == 'p' || write_mode[0] == 'b'){
+-      sprintf(pdb_out_path, "%s_out.pdb", out_path_tmp);
++      fp_io_format(pdb_out_path, "%s_out.pdb", out_path_tmp);
+ 
+       write_pockets_single_pdb(pdb_out_path, pdb, pockets);
+       }
+ 
+       /*Writing full mmcif*/
+       if(write_mode[0] == 'm' || write_mode[0] == 'b'){
+-      sprintf(mmcif_out_path, "%s_out.cif", out_path_tmp);
++      fp_io_format(mmcif_out_path, "%s_out.cif", out_path_tmp);
+       write_pockets_single_mmcif(mmcif_out_path, pdb, pockets);
+       }
+ 
+-      sprintf(info_out_path, "%s_info.txt", out_path_tmp);
++      fp_io_format(info_out_path, "%s_info.txt", out_path_tmp);
+       write_out_fpocket_info_file(pockets, info_out_path);
+ 
+       /* Writing pockets as a single pqr */
+-      sprintf(fout, "%s_pockets.pqr", out_path_tmp);
++      fp_io_format(fout, "%s_pockets.pqr", out_path_tmp);
+       write_pockets_single_pqr(fout, pockets);
+ 
+       /* Writing individual pockets pqr */
+       if (strlen(pdb_path) > 0)
+-         sprintf(out_path, "%s/%s_out", pdb_path, pdb_code);
++         fp_io_format(out_path, "%s/%s_out", pdb_path, pdb_code);
+       else
+-         sprintf(out_path, "%s_out", pdb_code);
+-
+-      sprintf(out_path_tmp, "%s/pockets", out_path);
+-      sprintf(command, "mkdir %s", out_path_tmp);
+-      status = system(command);
+-      /*if(status != 0) {
+-			return ;
+-		}*/
++         fp_io_format(out_path, "%s_out", pdb_code);
++
++      fp_io_format(out_path_tmp, "%s/pockets", out_path);
++      fp_io_mkdir(out_path_tmp);
+ 
+       write_each_pocket(out_path_tmp, pockets);
+    }
+@@ -150,7 +140,7 @@
+ void write_out_fpocket_info_file(c_lst_pockets *pockets, char *output_file_name)
+ {
+    FILE *f = NULL;
+-   f = fopen(output_file_name, "w");
++   f = fp_io_open(output_file_name, "w");
+    node_pocket *pcur = NULL;
+    s_desc *pdesc = NULL;
+    int i = 0;
+@@ -209,6 +199,7 @@
+    {
+       fprintf(f, "No pockets found\n");
+    }
++   fp_io_close(f);
+ }
+ /**-----------------------------------------------------------------------------
+    ## FUNCTION:
+@@ -220,11 +211,10 @@
+ */
+ void write_out_fpocket_DB(c_lst_pockets *pockets, s_pdb *pdb, char *input_name) //s_fparams *params)
+ {
+-   char pdb_code[350] = "";
+-   char pdb_path[350] = "";
+-   char out_path[350] = "";
+-   char pdb_out_path[350] = "";
+-   char command[370] = "";
++   char pdb_code[FP_IO_PATH_MAX] = "";
++   char pdb_path[FP_IO_PATH_MAX] = "";
++   char out_path[FP_IO_PATH_MAX] = "";
++   char pdb_out_path[FP_IO_PATH_MAX] = "";
+ 
+    if (pockets)
+    {
+@@ -233,15 +223,14 @@
+       extract_path(input_name, pdb_path);
+       remove_ext(pdb_code);
+       remove_path(pdb_code);
+-      /*sprintf(out_path, "%s/%s_out", pdb_path, pdb_code) ;*/
++      /*fp_io_format(out_path, "%s/%s_out", pdb_path, pdb_code) ;*/
+       if (strlen(pdb_path) > 0)
+-         sprintf(out_path, "%s/%s_out", pdb_path, pdb_code);
++         fp_io_format(out_path, "%s/%s_out", pdb_path, pdb_code);
+       else
+-         sprintf(out_path, "%s_out", pdb_code);
+-      sprintf(command, "mkdir -p %s", out_path);
+-      int status = system(command);
++         fp_io_format(out_path, "%s_out", pdb_code);
++      fp_io_mkdir(out_path);
+       // Writing full pdb
+-      sprintf(pdb_out_path, "%s_out.pdb", out_path);
++      fp_io_format(pdb_out_path, "%s_out.pdb", out_path);
+ 
+       write_each_pocket_for_DB(out_path, pockets, pdb);
+       //write_each_matrix(out_path,pockets);
+@@ -288,15 +277,15 @@
+       fprintf(f, "\n");
+       fflush(f);
+ 
+-      /* sprintf(filename,"pocket_%d.txt",n);
+-        f=fopen(filename,"w");
++      /* fp_io_format(filename,"pocket_%d.txt",n);
++        f=fp_io_open(filename,"w");
+         fprintf(f,"probe apolar_surface polar_surface\n");
+ 
+         int i;
+         for(i=0;i<l;i++){
+             fprintf(f,"%.3f %.3f %.3f\n",p->probe_size[i], p->apol_asa_probe[i],p->pol_asa_probe[i]);
+         }
+-        fclose(f);*/
++        fp_io_close(f);*/
+       npcur = npcur->next;
+       n++;
+       r++;
+--- a/src/mdparams.c
++++ b/src/mdparams.c
+@@ -1,5 +1,6 @@
+ 
+ #include "../headers/mdparams.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -132,7 +133,7 @@
+     char *str_list_file = NULL;
+     char **args_copy = my_malloc(sizeof (char**) *nargs);
+     for (i = 0; i < nargs; i++) {
+-        args_copy[i] = my_malloc(sizeof (args[i]));
++        args_copy[i] = my_malloc(strlen(args[i]) + 1);
+         strcpy(args_copy[i], args[i]);
+     }
+ 
+@@ -181,31 +182,31 @@
+ //                printf("option -t with value `%s'\n", optarg);
+                 status++;
+                 par->flag_MD = 1;
+-                strcpy(par->f_traj, optarg);
++                fp_io_copy(par->f_traj, M_MAX_FILE_NAME_LENGTH, optarg);
+                 traj_file_defined++;
+                 break;
+             case M_MDPAR_TRAJECTORY_FORMAT:
+ //                printf("option -O with value `%s'\n", optarg);
+-                strcpy(par->traj_format, optarg);
++                fp_io_copy(par->traj_format, M_MAX_FORMAT_NAME_LENGTH, optarg);
+                 traj_format_defined++;
+                 status++;
+                 break;
+             case M_MDPAR_TOPOLOGY_FILE:
+ //                printf("option -P with value `%s'\n", optarg);
+-                strcpy(par->f_topo, optarg);
+-                strcpy(par->fpar->topology_path, optarg);
++                fp_io_copy(par->f_topo, M_MAX_FILE_NAME_LENGTH, optarg);
++                fp_io_copy(par->fpar->topology_path, M_MAX_PDB_NAME_LEN, optarg);
+                 status++;
+                 traj_topology_defined++;
+                 break;
+             case M_MDPAR_TOPOLOGY_FORMAT:
+ //                printf("option -T with value `%s'\n", optarg);
+-                strcpy(par->topo_format, optarg);
++                fp_io_copy(par->topo_format, M_MAX_FORMAT_NAME_LENGTH, optarg);
+                 traj_topology_format_defined++;
+                 status++;
+                 break;
+ 
+             case M_PAR_TOPOLOGY:
+-                strcpy(par->fpar->topology_path, optarg);
++                fp_io_copy(par->fpar->topology_path, M_MAX_PDB_NAME_LEN, optarg);
+                 traj_topology_defined++;
+                 break;
+ 
+@@ -217,22 +218,22 @@
+                 break;
+ 
+             case M_MDPAR_OUTPUT_FILE:
+-                sprintf(par->f_pqr, "%s.pqr", optarg);
+-                sprintf(par->f_freqdx, "%s_freq.dx", optarg);
+-                sprintf(par->f_densdx, "%s_dens.dx", optarg);
+-                sprintf(par->f_freqiso, "%s_freq_iso_0_5.pdb", optarg);
+-                sprintf(par->f_densiso, "%s_dens_iso_8.pdb", optarg);
+-                sprintf(par->f_desc, "%s_descriptors.txt", optarg);
+-                sprintf(par->f_ppdb, "%s_mdpocket.pdb", optarg);
+-                sprintf(par->f_apdb, "%s_mdpocket_atoms.pdb", optarg);
+-                sprintf(par->f_appdb, "%s_all_atom_pdensities.pdb", optarg);
+-                sprintf(par->f_elec, "%s_elec_grid.dx", optarg);
+-                sprintf(par->f_vdw, "%s_vdw_grid.dx", optarg);
++                fp_io_snprintf(par->f_pqr, M_MAX_FILE_NAME_LENGTH, "%s.pqr", optarg);
++                fp_io_snprintf(par->f_freqdx, M_MAX_FILE_NAME_LENGTH, "%s_freq.dx", optarg);
++                fp_io_snprintf(par->f_densdx, M_MAX_FILE_NAME_LENGTH, "%s_dens.dx", optarg);
++                fp_io_snprintf(par->f_freqiso, M_MAX_FILE_NAME_LENGTH, "%s_freq_iso_0_5.pdb", optarg);
++                fp_io_snprintf(par->f_densiso, M_MAX_FILE_NAME_LENGTH, "%s_dens_iso_8.pdb", optarg);
++                fp_io_snprintf(par->f_desc, M_MAX_FILE_NAME_LENGTH, "%s_descriptors.txt", optarg);
++                fp_io_snprintf(par->f_ppdb, M_MAX_FILE_NAME_LENGTH, "%s_mdpocket.pdb", optarg);
++                fp_io_snprintf(par->f_apdb, M_MAX_FILE_NAME_LENGTH, "%s_mdpocket_atoms.pdb", optarg);
++                fp_io_snprintf(par->f_appdb, M_MAX_FILE_NAME_LENGTH, "%s_all_atom_pdensities.pdb", optarg);
++                fp_io_snprintf(par->f_elec, M_MAX_FILE_NAME_LENGTH, "%s_elec_grid.dx", optarg);
++                fp_io_snprintf(par->f_vdw, M_MAX_FILE_NAME_LENGTH, "%s_vdw_grid.dx", optarg);
+ 
+                 break;
+ 
+             case M_MDPAR_INPUT_FILE2:
+-                strcpy(par->fwantedpocket, optarg);
++                fp_io_copy(par->fwantedpocket, M_MAX_FILE_NAME_LENGTH, optarg);
+                 break;
+ 
+             case M_MDPAR_SCORING_MODE:
+@@ -306,7 +307,7 @@
+ 		 snapbuf[M_MAX_PDB_NAME_LEN*2+6];
+ 
+ 	/* Loading data. */
+-	f = fopen(str_list_file, "r") ;
++	f = fp_io_open(str_list_file, "r") ;
+ 
+ 	if(f) {
+         //first read the amount of files to read
+@@ -342,7 +343,7 @@
+ 	else {
+ 		fprintf(stderr, "! File %s doesn't exists\n", str_list_file) ;
+ 	}
+-        fclose(f);
++        fp_io_close(f);
+         return nread ;
+ }
+ 
+--- a/src/mdpocket.c
++++ b/src/mdpocket.c
+@@ -1,4 +1,5 @@
+ #include "../headers/mdpocket.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -125,13 +126,13 @@
+ 
+     if (par) {
+         /* Opening output files */
+-        //fout[0] = fopen(par->f_pqr,"w") ;   /*concat pqr output*/
+-        fout1 = fopen(par->f_freqdx, "w"); /*grid dx output*/
+-        fout2 = fopen(par->f_densdx, "w"); /*grid dx output*/
+-        fout3 = fopen(par->f_freqiso, "w"); /*iso pdb output*/
+-        fout4 = fopen(par->f_densiso, "w"); /*iso pdb output*/
+-        fout5 = fopen(par->f_appdb, "w"); /*all atom -> pocket density output on bfactors*/
+-        timef = fopen("time.txt", "w"); /*performance measurement output*/
++        //fout[0] = fp_io_open(par->f_pqr,"w") ;   /*concat pqr output*/
++        fout1 = fp_io_open(par->f_freqdx, "w"); /*grid dx output*/
++        fout2 = fp_io_open(par->f_densdx, "w"); /*grid dx output*/
++        fout3 = fp_io_open(par->f_freqiso, "w"); /*iso pdb output*/
++        fout4 = fp_io_open(par->f_densiso, "w"); /*iso pdb output*/
++        fout5 = fp_io_open(par->f_appdb, "w"); /*all atom -> pocket density output on bfactors*/
++        timef = fp_io_open("time.txt", "w"); /*performance measurement output*/
+         if (fout1 && fout2 && fout3 && fout4 && fout5) {
+           
+             //mdconcat=init_md_concat();  /*alloc & init of the mdconcat structure*/
+@@ -231,7 +232,7 @@
+                 }
+                 k = 0;
+                 s_atm *cur_atom;
+-                //                FILE *testxyz = fopen("test.xyz", "w");
++                //                FILE *testxyz = fp_io_open("test.xyz", "w");
+                 while (rc != -1) {
+                     //                    print_number_of_objects_in_memory();
+                     k++;
+@@ -268,7 +269,7 @@
+                     //                    fflush(testxyz);
+ 
+                 }
+-                //                fclose(testxyz);
++                //                fp_io_close(testxyz);
+                 free_pdb_atoms(topology_pdb); /*free atoms of the snapshot*/
+ 
+                 if (rc == -1) {
+@@ -295,13 +296,13 @@
+                     remove_ext(pdb_code);
+                     remove_path(pdb_code);
+                     sprintf(cf_name, "%s_out.pdb", pdb_code);
+-                    cf = fopen(cf_name, "w");
++                    cf = fp_io_open(cf_name, "w");
+                     cpdb = open_pdb_file(par->fsnapshot[i],par);
+                     rpdb_read(cpdb, NULL, M_DONT_KEEP_LIG, 0,par->fpar);
+                     project_grid_on_atoms(densgrid, cpdb);
+                     write_first_bfactor_density(cf, cpdb);
+                     free_pdb_atoms(cpdb);
+-                    fclose(cf);
++                    fp_io_close(cf);
+                 }
+ 
+             }
+@@ -314,11 +315,11 @@
+        
+             write_md_grid(freqgrid, fout1, fout3, par, M_MDP_DEFAULT_ISO_VALUE_FREQ); /*write the grid to a vmd readable dx file*/
+             write_md_grid(densgrid, fout2, fout4, par, M_MDP_DEFAULT_ISO_VALUE_DENS); /*write the grid to a vmd readable dx file*/
+-            fclose(fout1);
+-            fclose(fout2);
+-            fclose(fout3);
+-            fclose(fout4);
+-            fclose(fout5);
++            fp_io_close(fout1);
++            fp_io_close(fout2);
++            fp_io_close(fout3);
++            fp_io_close(fout4);
++            fp_io_close(fout5);
+ 
+             /*free the memory for the grids noz*/
+             free_md_grid(freqgrid);
+@@ -338,7 +339,7 @@
+                 }
+             }
+         }
+-        fclose(timef); /*close the performance measurement file handle*/
++        fp_io_close(timef); /*close the performance measurement file handle*/
+         /*free_mdconcat(mdconcat);*/ /*should be freed by free_all*/
+     }
+ }
+@@ -361,7 +362,7 @@
+     int i, natms, j, k;
+     s_pdb *topology_pdb = NULL;
+     s_fparams *params = par->fpar;
+-    FILE *null = fopen("/dev/null", "w"); /*open a /dev/null redir for the pqr concat output*/
++    FILE *null = fp_io_open("/dev/null", "w"); /*open a /dev/null redir for the pqr concat output*/
+     FILE *descfile = NULL; /*file handle for the descriptor file*/
+     FILE * fout[2];
+     FILE *elec_file = NULL;
+@@ -406,9 +407,9 @@
+ 
+ 
+     if (par) {
+-        descfile = fopen(par->f_desc, "w"); /*open the descriptor output file*/
+-        fout[0] = fopen(par->f_ppdb, "w");
+-        fout[1] = fopen(par->f_apdb, "w");
++        descfile = fp_io_open(par->f_desc, "w"); /*open the descriptor output file*/
++        fout[0] = fp_io_open(par->f_ppdb, "w");
++        fout[1] = fp_io_open(par->f_apdb, "w");
+ 
+         /*print all the headers in this file*/
+         fprintf(descfile, M_MDP_OUTP_HEADER);
+@@ -565,8 +566,8 @@
+                         if (k % 10 == 0) {
+                             sprintf(vdwgrid_path, "vdw_energy_grid_%04d.dx", k);
+                             sprintf(elecgrid_path, "elec_energy_grid_%04d.dx", k);
+-                            f_out_vdwgrid = fopen(vdwgrid_path, "w");
+-                            f_out_elecgrid = fopen(elecgrid_path, "w");
++                            f_out_vdwgrid = fp_io_open(vdwgrid_path, "w");
++                            f_out_elecgrid = fp_io_open(elecgrid_path, "w");
+                         }
+                         if (k == 1) {
+                             pocket_vdw_grid = init_pocket_grid(cpocket);
+@@ -579,8 +580,8 @@
+                             write_grid(pocket_vdw_grid, f_out_vdwgrid);
+                             write_grid(pocket_elec_grid, f_out_elecgrid);
+ 
+-                            fclose(f_out_vdwgrid);
+-                            fclose(f_out_elecgrid);
++                            fp_io_close(f_out_vdwgrid);
++                            fp_io_close(f_out_elecgrid);
+                         }
+                     }
+ 
+@@ -626,26 +627,26 @@
+             if (par->fpar->flag_do_grid_calculations) {
+                 assign_mean_energies(pocket_vdw_grid, k);
+                 assign_mean_energies(pocket_elec_grid, k);
+-                elec_file = fopen(par->f_elec, "w");
+-                vdw_file = fopen(par->f_vdw, "w");
++                elec_file = fp_io_open(par->f_elec, "w");
++                vdw_file = fp_io_open(par->f_vdw, "w");
+ 
+                 write_grid(pocket_vdw_grid, vdw_file);
+-                fclose(vdw_file);
++                fp_io_close(vdw_file);
+ 
+                 write_grid(pocket_elec_grid, elec_file);
+-                fclose(elec_file);
++                fp_io_close(elec_file);
+ 
+             }
+ 
+             //free_pdb_atoms(topology_pdb); /*free memory of the current snapshot atoms*/
+         }
+ 
+-        fclose(descfile); /*close the descriptor output file handle*/
++        fp_io_close(descfile); /*close the descriptor output file handle*/
+         /*free_mdconcat(mdconcat);*/ /*should be freed by free_all*/
+-        for (i = 0; i < 2; i++) fclose(fout[i]);
+-    }
+-    fclose(wantedpocket->fpdb);
+-    fclose(null); /*close the /dev/null file handle*/
++        for (i = 0; i < 2; i++) fp_io_close(fout[i]);
++    }
++    fp_io_close(wantedpocket->fpdb);
++    fp_io_close(null); /*close the /dev/null file handle*/
+ }
+ 
+ /**
+--- a/src/tparams.c
++++ b/src/tparams.c
+@@ -1,5 +1,6 @@
+ 
+ #include "../headers/tparams.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -232,7 +233,7 @@
+ 		 ligbuf[5];
+ 
+ 	/* Loading data. */
+-	f = fopen(str_list_file, "r") ;
++	f = fp_io_open(str_list_file, "r") ;
+ 	if(f) {
+ 		while(fgets(buf, 210, f)) {
+ 			//n = par->nfiles ;
+--- a/src/tpocket.c
++++ b/src/tpocket.c
+@@ -1,4 +1,5 @@
+ #include "../headers/tpocket.h" 
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -97,7 +98,7 @@
+ 	}
+ 
+ 	/* Printing each complexe statistics */
+-	FILE *fp = fopen(par->p_output, "w") ;
++	FILE *fp = fp_io_open(par->p_output, "w") ;
+ 	if(fp) {
+ 		n1 = 0, n2 = 0, n3 = 0, n4 = 0, n5 = 0, n6 = 0 ;
+ 		fprintf(fp, "LIG COMPLEXE APO NB_PCK CRIT1 CRIT2 CRIT3 CRIT4 CRIT5 CRIT6 POS1 POS2 POS3 POS4 POS5 POS6 REL_OVLP1 REL_OVLP2 REL_OVLP3 REL_OVLP4 REL_OVLP5 REL_OVLP6 LIGMASS LIGVOL PVOL3 NATM3 PVOL6 NATM6\n") ;
+@@ -178,12 +179,12 @@
+ 
+ 		mean_lvol /= (float) par->nfiles ;
+ 
+-		fclose(fp) ;
++		fp_io_close(fp) ;
+ 	}
+ 	else fprintf(stdout, "The file %s could not be opened\n", par->p_output) ;
+ 
+ 	/* Printing global statistics */
+-	FILE *fg = fopen(par->g_output, "w") ;
++	FILE *fg = fp_io_open(par->g_output, "w") ;
+ 	if(fg) {
+ 		/* Write the first criteria statistics */
+ 		fprintf(fg, "===================== General statistics on all complexes =======================\n") ;
+@@ -388,7 +389,7 @@
+ 		fprintf(fg, "Mean pocket volume (estimation) : %10.2f\n", mean_pvol6) ;
+ 		fprintf(fg, "Mean number of pocket atom      : %4d\n", mean_nbatm6) ;
+ 
+-		fclose(fg) ;
++		fp_io_close(fg) ;
+ 	}
+ 	else fprintf(stdout, "The file %s could not be opened\n", par->g_output) ;
+ }
+--- a/src/write_visu.c
++++ b/src/write_visu.c
+@@ -1,4 +1,5 @@
+ #include "../headers/write_visu.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -87,32 +88,28 @@
+ 
+ void write_vmd(char *pdb_name, char *pdb_out_name)
+ {
+-	char fout[250] = "";
+-	char fout2[250] = "";
+-	char sys_cmd[250] = "";
+-	char c_tmp[255];
+-	int status;
++	char fout[FP_IO_PATH_MAX] = "";
++	char fout2[FP_IO_PATH_MAX] = "";
++	char c_tmp[FP_IO_PATH_MAX];
+ 
+ 	strcpy(c_tmp, pdb_name);
+ 	remove_path(c_tmp);
+ 	FILE *f, *f_tcl;
+-	sprintf(fout, "%s_VMD.sh", pdb_name);
+-	f = fopen(fout, "w");
++	fp_io_format(fout, "%s_VMD.sh", pdb_name);
++	f = fp_io_open(fout, "w");
+ 	if (f)
+ 	{
+-		sprintf(fout2, "%s.tcl", pdb_name);
+-
+-		f_tcl = fopen(fout2, "w");
++		fp_io_format(fout2, "%s.tcl", pdb_name);
++
++		f_tcl = fp_io_open(fout2, "w");
+ 		if (f_tcl)
+ 		{
+ 			/* Write bash script for visualization using VMD */
+-			fprintf(f, "#!/bin/bash\nvmd %s -e %s.tcl\n", pdb_out_name, c_tmp);
++			fp_io_launcher(f, "vmd", pdb_out_name, c_tmp, ".tcl");
+ 			fflush(f);
+-			fclose(f);
++			fp_io_close(f);
+ 
+ 			/* Make tcl script executable, and Write tcl script */
+-			sprintf(sys_cmd, "chmod +x %s", fout);
+-			status = system(sys_cmd);
+ 
+ 			fprintf(f_tcl, "proc highlighting { colorId representation id selection } {\n");
+ 			fprintf(f_tcl, "   puts \"highlighting $id\"\n");
+@@ -122,7 +119,9 @@
+ 			fprintf(f_tcl, "   mol selection $selection\n");
+ 			fprintf(f_tcl, "   mol addrep $id\n}\n\n");
+ 
+-			fprintf(f_tcl, "set id [mol new %s_out.pdb type pdb]\n", c_tmp);
++			fputs("set id [mol new ", f_tcl);
++			fp_io_tcl_literal(f_tcl, c_tmp, "_out.pdb");
++			fputs(" type pdb]\n", f_tcl);
+ 			fprintf(f_tcl, "mol delrep top $id\n");
+ 
+ 			fprintf(f_tcl, "highlighting Name \"Lines\" $id \"protein\"\n");
+@@ -131,17 +130,19 @@
+ 			fprintf(f_tcl, "highlighting \"ColorID 7\" \"VdW 0.4\" $id \"protein and occupancy>0.95\"\n");
+ 
+ 			//fprintf(f_tcl,"mol new \"../%s.pdb\"\n",c_tmp);
+-			fprintf(f_tcl, "set id [mol new %s_pockets.pqr type pqr]\n\
++			fputs("set id [mol new ", f_tcl);
++			fp_io_tcl_literal(f_tcl, c_tmp, "_pockets.pqr");
++			fputs(" type pqr]\n\
+                         mol selection \"all\" \n \
+                         mol material \"Glass3\" \n \
+                         mol delrep top $id \n \
+                         mol representation \"QuickSurf 0.3\" \n \
+                         mol color ResId $id \n \
+                         mol addrep $id \n",
+-					c_tmp);
++					f_tcl);
+ 			fprintf(f_tcl, "highlighting Index \"Points 1\" $id \"resname STP\"\n");
+ 			fprintf(f_tcl, "display rendermode GLSL\n");
+-			fclose(f_tcl);
++			fp_io_close(f_tcl);
+ 		}
+ 		else
+ 		{
+@@ -156,33 +157,29 @@
+ 
+ void write_vmd_mmcif(char *pdb_name, char *pdb_out_name)
+ {
+-	char fout[250] = "";
+-	char fout2[250] = "";
+-	char sys_cmd[250] = "";
+-	char c_tmp[255];
+-	int status;
++	char fout[FP_IO_PATH_MAX] = "";
++	char fout2[FP_IO_PATH_MAX] = "";
++	char c_tmp[FP_IO_PATH_MAX];
+ 
+ 	strcpy(c_tmp, pdb_name);	
+ 	remove_path(c_tmp);
+ 	FILE *f, *f_tcl;
+-	sprintf(fout, "%s_cif_VMD.sh", pdb_name);
+-	f = fopen(fout, "w");
++	fp_io_format(fout, "%s_cif_VMD.sh", pdb_name);
++	f = fp_io_open(fout, "w");
+ 	if (f)
+ 	{
+-		sprintf(fout2, "%s_cif.tcl", pdb_name);
+-
+-		f_tcl = fopen(fout2, "w");
++		fp_io_format(fout2, "%s_cif.tcl", pdb_name);
++
++		f_tcl = fp_io_open(fout2, "w");
+ 		if (f_tcl)
+ 		{
+ 			
+ 			/* Write bash script for visualization using VMD */
+-			fprintf(f, "#!/bin/bash\nvmd %s -e %s_cif.tcl\n", pdb_out_name, c_tmp);
++			fp_io_launcher(f, "vmd", pdb_out_name, c_tmp, "_cif.tcl");
+ 			fflush(f);
+-			fclose(f);
++			fp_io_close(f);
+ 
+ 			/* Make tcl script executable, and Write tcl script */
+-			sprintf(sys_cmd, "chmod +x %s", fout);
+-			status = system(sys_cmd);
+ 
+ 			fprintf(f_tcl, "proc highlighting { colorId representation id selection } {\n");
+ 			fprintf(f_tcl, "   puts \"highlighting $id\"\n");
+@@ -192,7 +189,9 @@
+ 			fprintf(f_tcl, "   mol selection $selection\n");
+ 			fprintf(f_tcl, "   mol addrep $id\n}\n\n");
+ 
+-			fprintf(f_tcl, "set id [mol new %s_out.cif type cif]\n", c_tmp);
++			fputs("set id [mol new ", f_tcl);
++			fp_io_tcl_literal(f_tcl, c_tmp, "_out.cif");
++			fputs(" type cif]\n", f_tcl);
+ 			fprintf(f_tcl, "mol delrep top $id\n");
+ 
+ 			fprintf(f_tcl, "highlighting Name \"Lines\" $id \"protein\"\n");
+@@ -201,17 +200,19 @@
+ 			fprintf(f_tcl, "highlighting \"ColorID 7\" \"VdW 0.4\" $id \"protein and occupancy>0.95\"\n");
+ 
+ 			//fprintf(f_tcl,"mol new \"../%s.pdb\"\n",c_tmp);
+-			fprintf(f_tcl, "set id [mol new %s_pockets.pqr type pqr]\n\
++			fputs("set id [mol new ", f_tcl);
++			fp_io_tcl_literal(f_tcl, c_tmp, "_pockets.pqr");
++			fputs(" type pqr]\n\
+                         mol selection \"all\" \n \
+                         mol material \"Glass3\" \n \
+                         mol delrep top $id \n \
+                         mol representation \"QuickSurf 0.3\" \n \
+                         mol color ResId $id \n \
+                         mol addrep $id \n",
+-					c_tmp);
++					f_tcl);
+ 			fprintf(f_tcl, "highlighting Index \"Points 1\" $id \"resname STP\"\n");
+ 			fprintf(f_tcl, "display rendermode GLSL\n");
+-			fclose(f_tcl);
++			fp_io_close(f_tcl);
+ 		}
+ 		else
+ 		{
+@@ -240,33 +241,31 @@
+ */
+ void write_pymol(char *pdb_name, char *pdb_out_name)
+ {
+-	char fout[250] = "";
+-	char fout2[250] = "";
+-	char sys_cmd[250] = "";
++	char fout[FP_IO_PATH_MAX] = "";
++	char fout2[FP_IO_PATH_MAX] = "";
+ 	FILE *f, *f_pml;
+-	char c_tmp[255];
+-	int status;
++	char c_tmp[FP_IO_PATH_MAX];
+ 
+ 	strcpy(c_tmp, pdb_name);
+ 	remove_path(c_tmp);
+-	sprintf(fout, "%s_PYMOL.sh", pdb_name);
+-	f = fopen(fout, "w");
++	fp_io_format(fout, "%s_PYMOL.sh", pdb_name);
++	f = fp_io_open(fout, "w");
+ 	if (f)
+ 	{
+-		sprintf(fout2, "%s.pml", pdb_name);
+-		f_pml = fopen(fout2, "w");
++		fp_io_format(fout2, "%s.pml", pdb_name);
++		f_pml = fp_io_open(fout2, "w");
+ 		if (f_pml)
+ 		{
+ 			/* Write bash script for visualization using VMD */
+-			fprintf(f, "#!/bin/bash\npymol %s.pml\n", c_tmp);
++			fp_io_launcher(f, "pymol", NULL, c_tmp, ".pml");
+ 			fflush(f);
+-			fclose(f);
+-
+-			sprintf(sys_cmd, "chmod +x %s", fout);
+-			status = system(sys_cmd);
++			fp_io_close(f);
++
+ 			/* Write pml script */
+ 			fprintf(f_pml, "from pymol import cmd,stored\n");
+-			fprintf(f_pml, "load %s\n", pdb_out_name);
++			fputs("cmd.load(", f_pml);
++			fp_io_python_literal(f_pml, pdb_out_name);
++			fputs(")\n", f_pml);
+ 			fprintf(f_pml, "#select pockets, resn STP\n");
+ 			fprintf(f_pml, "stored.list=[]\n");
+ 			fprintf(f_pml, "cmd.iterate(\"(resn STP)\",\"stored.list.append(resi)\")	#read info about residues STP\n");
+@@ -280,7 +279,7 @@
+ 			fprintf(f_pml, "for my_index in range(1,int(lastSTP)+1): cmd.set(\"sphere_scale\",\"0.3\",\"pocket\"+str(my_index))\n");
+ 			fprintf(f_pml, "for my_index in range(1,int(lastSTP)+1): cmd.set(\"sphere_transparency\",\"0.1\",\"pocket\"+str(my_index))\n");
+ 
+-			fclose(f_pml);
++			fp_io_close(f_pml);
+ 		}
+ 		else
+ 		{
+@@ -296,33 +295,31 @@
+ 
+ void write_pymol_mmcif(char *pdb_name, char *pdb_out_name)
+ {
+-	char fout[250] = "";
+-	char fout2[250] = "";
+-	char sys_cmd[250] = "";
++	char fout[FP_IO_PATH_MAX] = "";
++	char fout2[FP_IO_PATH_MAX] = "";
+ 	FILE *f, *f_pml;
+-	char c_tmp[255];
+-	int status;
++	char c_tmp[FP_IO_PATH_MAX];
+ 
+ 	strcpy(c_tmp, pdb_name);
+ 	remove_path(c_tmp);
+-	sprintf(fout, "%s_cif_PYMOL.sh", pdb_name);
+-	f = fopen(fout, "w");
++	fp_io_format(fout, "%s_cif_PYMOL.sh", pdb_name);
++	f = fp_io_open(fout, "w");
+ 	if (f)
+ 	{
+-		sprintf(fout2, "%s_cif.pml", pdb_name);
+-		f_pml = fopen(fout2, "w");
++		fp_io_format(fout2, "%s_cif.pml", pdb_name);
++		f_pml = fp_io_open(fout2, "w");
+ 		if (f_pml)
+ 		{
+ 			/* Write bash script for visualization using VMD */
+-			fprintf(f, "#!/bin/bash\npymol %s_cif.pml\n", c_tmp);
++			fp_io_launcher(f, "pymol", NULL, c_tmp, "_cif.pml");
+ 			fflush(f);
+-			fclose(f);
+-
+-			sprintf(sys_cmd, "chmod +x %s", fout);
+-			status = system(sys_cmd);
++			fp_io_close(f);
++
+ 			/* Write pml script */
+ 			fprintf(f_pml, "from pymol import cmd,stored\n");
+-			fprintf(f_pml, "load %s\n", pdb_out_name);
++			fputs("cmd.load(", f_pml);
++			fp_io_python_literal(f_pml, pdb_out_name);
++			fputs(")\n", f_pml);
+ 			fprintf(f_pml, "#select pockets, resn STP\n");
+ 			fprintf(f_pml, "stored.list=[]\n");
+ 			fprintf(f_pml, "cmd.iterate(\"(resn STP)\",\"stored.list.append(resi)\")	#read info about residues STP\n");
+@@ -336,7 +333,7 @@
+ 			fprintf(f_pml, "for my_index in range(1,int(lastSTP)+1): cmd.set(\"sphere_scale\",\"0.3\",\"pocket\"+str(my_index))\n");
+ 			fprintf(f_pml, "for my_index in range(1,int(lastSTP)+1): cmd.set(\"sphere_transparency\",\"0.1\",\"pocket\"+str(my_index))\n");
+ 
+-			fclose(f_pml);
++			fp_io_close(f_pml);
+ 		}
+ 		else
+ 		{
+@@ -347,4 +344,4 @@
+ 	{
+ 		fprintf(stderr, "! The file %s could not be opened!\n", fout);
+ 	}
+-}
+\ No newline at end of file
++}
+--- a/src/writepocket.c
++++ b/src/writepocket.c
+@@ -1,5 +1,6 @@
+ 
+ #include "../headers/writepocket.h"
++#include "../headers/fp_io.h"
+ /*
+  * Copyright <2012> <Vincent Le Guilloux,Peter Schmidtke, Pierre Tuffery>
+  * Copyright <2013-2018> <Peter Schmidtke, Vincent Le Guilloux>
+@@ -122,7 +123,7 @@
+ void write_pocket_pqr_DB(const char out[], s_pocket *pocket) {
+     node_vertice *vcur = NULL;
+     int i=0;
+-    FILE *f = fopen(out, "w");
++    FILE *f = fp_io_open(out, "w");
+     if (f && pocket) {
+         vcur = pocket->v_lst->first;
+ 
+@@ -134,7 +135,7 @@
+         }
+ 
+         fprintf(f, "TER\nEND\n");
+-        fclose(f);
++        fp_io_close(f);
+     } else {
+         if (!f) fprintf(stderr, "! The file %s could not be opened!\n", out);
+         else fprintf(stderr, "! Invalid pocket to write in write_pocket_pqr !\n");
+@@ -149,7 +150,7 @@
+     int *sa = NULL; /*surrounding atoms container*/
+     s_vvertice **tab_vert = NULL;
+ 
+-    FILE *f = fopen(out, "w");
++    FILE *f = fp_io_open(out, "w");
+     if (f && pocket) {
+         // First get the list of atoms
+         tab_vert = (s_vvertice **) my_malloc(pocket->v_lst->n_vertices * sizeof (s_vvertice*));
+@@ -173,7 +174,7 @@
+         }
+         
+         fprintf(f, "TER\nEND\n");
+-        fclose(f);
++        fp_io_close(f);
+     } else {
+         if (!f) fprintf(stderr, "! The file %s could not be opened!\n", out);
+         else fprintf(stderr, "! Invalid pocket to write in write_pocket_pqr !\n");
+@@ -191,12 +192,12 @@
+     int n_sa = 0;
+     int *sa = NULL; /*surrounding atoms container*/
+     s_vvertice **tab_vert = NULL;
+-    char tmp[250];
++    char tmp[strlen(out) + 1];
+     strcpy(tmp,out);
+     remove_ext(tmp);
+     remove_path(tmp);
+-    FILE *f = fopen(out, "w");
+-    fprintf(f,"data_%s\n# \n",tmp);
++    FILE *f = fp_io_open(out, "w");
++    fp_io_cif_block(f, tmp);
+     fprintf(f,"%s",atomSiteHeader);/*print the header*/
+     if (f && pocket) {
+         // First get the list of atoms
+@@ -221,7 +222,7 @@
+         }
+         
+         fprintf(f, "#\n");
+-        fclose(f);
++        fp_io_close(f);
+     } else {
+         if (!f) fprintf(stderr, "! The file %s could not be opened!\n", out);
+         else fprintf(stderr, "! Invalid pocket to write in write_pocket_pqr !\n");
+@@ -253,7 +254,7 @@
+     node_pocket *nextPocket;
+     node_vertice *nextVertice;
+     int i=0;
+-    FILE *f = fopen(out, "w");
++    FILE *f = fp_io_open(out, "w");
+     if (f) {
+         if (pdb) {
+             if (pdb->latoms) write_pdb_atoms(f, pdb->latoms, pdb->natoms);
+@@ -283,7 +284,7 @@
+             }
+         }
+ 
+-        fclose(f);
++        fp_io_close(f);
+     } else {
+         fprintf(stderr, "! The file %s could not be opened!\n", out);
+     }
+@@ -293,13 +294,13 @@
+     node_pocket *nextPocket;
+     node_vertice *nextVertice;
+     int i=0;
+-    char tmp[250];
++    char tmp[strlen(out) + 1];
+     strcpy(tmp,out);
+     remove_ext(tmp);
+     remove_path(tmp);
+ 
+-    FILE *f = fopen(out, "w");
+-    fprintf(f,"data_%s\n# \n",tmp);
++    FILE *f = fp_io_open(out, "w");
++    fp_io_cif_block(f, tmp);
+     fprintf(f,"%s",atomSiteHeader);/*print the header*/
+     if (f) {
+         if (pdb) {
+@@ -331,7 +332,7 @@
+             }
+         }
+         fprintf(f,"# \n");/*end of mmcif file*/
+-      fclose(f);
++      fp_io_close(f);
+     } else {
+         fprintf(stderr, "! The file %s could not be opened!\n", out);
+     }
+@@ -406,7 +407,7 @@
+     node_pocket *nextPocket;
+     node_vertice *nextVertice;
+     int i = 0;
+-    FILE *f = fopen(out, "w");
++    FILE *f = fp_io_open(out, "w");
+     if (f) {
+ 
+         if (pockets) {
+@@ -433,7 +434,7 @@
+         }
+ 
+         fprintf(f, "TER\nEND\n");
+-        fclose(f);
++        fp_io_close(f);
+     } else {
+         fprintf(stderr, "! The file %s could not be opened!\n", out);
+     }
+@@ -550,7 +551,7 @@
+     node_vertice *vcur = NULL;
+     int i=0;
+ 
+-    FILE *f = fopen(out, "w");
++    FILE *f = fp_io_open(out, "w");
+     if (f && pocket) {
+         fprintf(f, "HEADER\n");
+         fprintf(f, "HEADER This is a pqr format file writen by the programm fpocket.                 \n");
+@@ -583,7 +584,7 @@
+         }
+ 
+         fprintf(f, "TER\nEND\n");
+-        fclose(f);
++        fp_io_close(f);
+     } else {
+         if (!f) fprintf(stderr, "! The file %s could not be opened!\n", out);
+         else fprintf(stderr, "! Invalid pocket to write in write_pocket_pqr !\n");
+@@ -615,7 +616,7 @@
+     s_atm **atms = (s_atm**) my_malloc(sizeof (s_atm*)*10);
+     s_atm *atom = NULL;
+ 
+-    FILE *f = fopen(out, "w");
++    FILE *f = fp_io_open(out, "w");
+     if (f && pocket) {
+ 
+         fprintf(f, "HEADER\n");
+@@ -670,7 +671,7 @@
+         }
+ 
+         fprintf(f, "TER\nEND\n");
+-        fclose(f);
++        fp_io_close(f);
+     } else {
+         if (!f) fprintf(stderr, "! The file %s could not be opened!\n", out);
+         else fprintf(stderr, "! Invalid pocket to write in write_pocket_pqr !\n");
+@@ -688,13 +689,13 @@
+ 
+     s_atm **atms = (s_atm**) my_malloc(sizeof (s_atm*)*10);
+     s_atm *atom = NULL;
+-    char tmp[250];
+-    FILE *f = fopen(out, "w");
++    char tmp[strlen(out) + 1];
++    FILE *f = fp_io_open(out, "w");
+     strcpy(tmp,out);
+     remove_ext(tmp);
+     remove_path(tmp);
+     if (f && pocket) {
+-        fprintf(f, "data_%s\n# \n",tmp);
++        fp_io_cif_block(f, tmp);
+         fprintf(f, "loop_\n");
+         fprintf(f, "_struct.pdbx_descriptor\n");
+         fprintf(f, "This is a mmcif format file writen by the programm fpocket.                 \n");
+@@ -749,7 +750,7 @@
+         }
+ 
+         fprintf(f, "# \n");
+-        fclose(f);
++        fp_io_close(f);
+     } else {
+         if (!f) fprintf(stderr, "! The file %s could not be opened!\n", out);
+         else fprintf(stderr, "! Invalid pocket to write in write_pocket_pqr !\n");

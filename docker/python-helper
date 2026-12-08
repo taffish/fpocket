@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+case "${0##*/}" in
+  createMDPocketInputFile.py|extractISOPdb.py)
+    exec python3 "/opt/fpocket/share/scripts/${0##*/}" "$@" ;;
+  *) printf '%s\n' 'Unknown fpocket helper' >&2; exit 2 ;;
+esac

@@ -1,0 +1,50 @@
+[package]
+name = "fpocket"
+kind = "tool"
+version = "4.2.4"
+release = 1
+license = "Apache-2.0"
+main = "src/main.taf"
+
+[repository]
+url = "https://github.com/taffish/fpocket"
+
+[command]
+name = "taf-fpocket"
+
+[runtime]
+pipe = true
+command_mode = true
+
+[container]
+image = "ghcr.io/taffish/fpocket:4.2.4-r1"
+dockerfile = "docker/Dockerfile"
+build_platforms = "linux/amd64"
+
+[meta]
+domain = "bio"
+categories = ["structural-biology", "protein-structure", "pocket-detection", "drug-discovery", "molecular-dynamics"]
+keywords = ["fpocket", "mdpocket", "dpocket", "tpocket", "protein pocket", "binding site", "cavity detection", "druggability", "Voronoi", "Qhull", "PDB", "mmCIF"]
+description = "fpocket 4.2.4 protein pocket detection suite with fpocket, mdpocket, dpocket, and tpocket."
+
+[upstream]
+name = "fpocket"
+type = "github"
+repo = "Discngine/fpocket"
+homepage = "https://github.com/Discngine/fpocket"
+manual = "https://github.com/Discngine/fpocket/blob/4.2.4/doc/MANUAL.md"
+release_url = "https://github.com/Discngine/fpocket/releases/tag/4.2.4"
+downloads = "https://github.com/Discngine/fpocket/archive/refs/tags/4.2.4.tar.gz"
+version = "4.2.4"
+commit = "467d058534cea9f12edde309648d6c4018573ab1"
+license = "MIT"
+citation = "Le Guilloux V, Schmidtke P, Tuffery P. Fpocket: an open source platform for ligand pocket detection. BMC Bioinformatics. 2009;10:168."
+doi = "10.1186/1471-2105-10-168"
+pmid = "19486540"
+watch = "tags"
+
+[smoke]
+backend = "docker"
+timeout = 240
+exist = ["fpocket", "mdpocket", "dpocket", "tpocket", "createMDPocketInputFile.py", "extractISOPdb.py", "fpocket-smoke", "python3", "bash", "sh", "grep", "sed", "ldd"]
+test = ["fpocket-smoke identity", "fpocket-smoke help", "fpocket-smoke dependencies", "fpocket-smoke pdb", "fpocket-smoke cif", "fpocket-smoke chain", "fpocket-smoke dpocket", "fpocket-smoke tpocket", "fpocket-smoke mdpocket", "fpocket-smoke trajectory", "fpocket-smoke helpers", "fpocket-smoke io"]

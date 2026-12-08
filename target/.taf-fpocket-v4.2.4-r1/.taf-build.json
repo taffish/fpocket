@@ -1,0 +1,6 @@
+{
+  "artifact": "taf-fpocket-v4.2.4-r1",
+  "schema": "taffish.build/v1",
+  "source_sha256": "132224449df4cbad9c9b8c68e3831377eb936ce76216b9e7409635e4a59f32f4",
+  "wrapper_sha256": "49a2f79e24276ea51ecb605f8ecf0553da013cd1087a115f697016b225d06793"
+}
